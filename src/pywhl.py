@@ -210,7 +210,7 @@ class CMakeBuildWheel:
             for target_lib in mod.target_libs:
                 for libname in [
                     target_lib.stem,
-                    re.sub(r".abi[0-9\.]+", "", target_lib.stem),
+                    re.sub(r".abi[0-9\.t]+", "", target_lib.stem),
                     re.sub(r"^lib", "", target_lib.stem),
                 ]:
                     mapping[libname] = target_lib.as_posix()

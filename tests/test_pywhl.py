@@ -17,6 +17,7 @@ Each test folder must provide:
   patches/py_add.patch            — adds a new .py file + updates CMakeLists.txt
 """
 
+import os
 import shlex
 import shutil
 import subprocess
@@ -25,6 +26,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
+from setuptools_scm import get_version
 
 TESTS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = TESTS_DIR.parent
@@ -93,9 +95,14 @@ requires_uv = pytest.mark.skipif(_UV is None, reason="uv is required for the bui
 requires_ninja = pytest.mark.skipif(shutil.which("ninja") is None, reason="Ninja is required for the fresh-tree test")
 
 
-def _uv_pip_install(python: Path, args: list[str | Path]) -> subprocess.CompletedProcess[str]:
+def _uv_pip_install(
+    python: Path,
+    args: list[str | Path],
+    *,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
     """Run `uv pip install --python <python> <args...>` (raises on non-zero exit)."""
-    return _run([str(_UV), "pip", "install", "--python", python, *args])
+    return _run([str(_UV), "pip", "install", "--python", python, *args], env=env)
 
 
 def _mtimes(files: list[Path]) -> dict[Path, float]:
@@ -412,7 +419,12 @@ def _prepare_backend_env(tmp_path: Path) -> tuple[Path, Path]:
         ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc"),
     )
     _make_venv(venv)
-    _uv_pip_install(_venv_python(venv), [source_copy])  # provides cmake_pywhl.build
+    # Preserve the checkout's resolved version when installing the Gitless copy.
+    env = {
+        **os.environ,
+        "SETUPTOOLS_SCM_PRETEND_VERSION_FOR_CMAKE_PYWHL": get_version(root=REPO_ROOT),
+    }
+    _uv_pip_install(_venv_python(venv), [source_copy], env=env)  # provides cmake_pywhl.build
     return source_copy, venv
 
 
