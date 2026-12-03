@@ -64,12 +64,12 @@ empty_parameter_set_mark = "fail_at_collect"
 reportImplicitStringConcatenation = false
 
 [build-system]
-requires = ["setuptools"]
+requires = ["setuptools>=64", "setuptools-scm>=8"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name="cmake_pywhl"
-version="0.0.6"
+dynamic = ["version"]
 description = "A short description of your project"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -80,4 +80,8 @@ include-package-data = true
 
 [tool.setuptools.package-data]
 "*" = ["*.cmake"]
+
+[tool.setuptools_scm]
+tag_regex = '^v(?P<version>\d+\.\d+\.\d+)$'
+version_scheme = "guess-next-dev"
 
