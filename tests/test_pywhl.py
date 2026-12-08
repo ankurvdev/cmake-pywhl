@@ -24,6 +24,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import sysconfig
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -117,7 +118,7 @@ def _mtimes(files: list[Path]) -> dict[Path, float]:
 def _host_platform_tag() -> str | None:
     """The platform tag of wheels built for this machine, or None on Linux without glibc."""
     if sys.platform == "win32":
-        return "win_amd64"
+        return {"win-amd64": "win_amd64", "win-arm64": "win_arm64", "win32": "win32"}[sysconfig.get_platform()]
     if sys.platform == "darwin":
         return f"macosx_11_0_{platform.machine()}"
     try:
@@ -602,14 +603,36 @@ def test_platform_tag_that_is_set_must_be_a_tag(tmp_path: Path) -> None:
 
 
 @pytest.mark.skipif(
+    sys.platform != "win32" or not os.environ.get("CMAKE_GENERATOR", "Visual Studio").startswith("Visual Studio"),
+    reason="-A chooses the target platform of the Visual Studio generators, the default generators on Windows",
+)
+@pytest.mark.parametrize(
+    ("generator_platform", "expected"),
+    [("x64", "win_amd64"), ("ARM64", "win_arm64"), ("Win32", "win32")],
+)
+def test_platform_tag_of_a_windows_target(tmp_path: Path, generator_platform: str, expected: str) -> None:
+    """The compiler's target names the tag, also when an x64 host builds for ARM64."""
+    tag, output = _configure_platform_tag(tmp_path, ["-A", generator_platform])
+    if tag != expected:
+        pytest.fail(f"Platform tag {tag!r}, not {expected!r}:\n{output}")
+
+
+@pytest.mark.skipif(
     not sys.platform.startswith("linux") or shutil.which("clang") is None,
     reason="The sysroot tests compile for other targets with clang on Linux",
 )
 @pytest.mark.parametrize(
     ("target", "cross", "expected"),
     [
-        # A cross build reads the glibc version of its sysroot's headers, not the host's.
+        # A cross build reads the glibc version of its sysroot's headers, not the host's, and the compiler
+        # names the architecture, whatever CMAKE_SYSTEM_PROCESSOR calls it.
         ("aarch64-linux-gnu", True, "manylinux_2_28_aarch64"),
+        ("i686-linux-gnu", True, "manylinux_2_28_i686"),
+        ("armv7a-linux-gnueabihf", True, "manylinux_2_28_armv7l"),
+        ("powerpc64le-linux-gnu", True, "manylinux_2_28_ppc64le"),
+        ("powerpc64-linux-gnu", True, "manylinux_2_28_ppc64"),
+        ("s390x-linux-gnu", True, "manylinux_2_28_s390x"),
+        ("riscv64-linux-gnu", True, "manylinux_2_28_riscv64"),
         # musl's loader prints musl's version.
         ("{arch}-linux-musl", False, "musllinux_1_2_{arch}"),
         # Cross builds cannot run the loader, so they fall back to linux_<arch> and ask for PYWHL_PLATFORM_TAG.
@@ -622,7 +645,7 @@ def test_platform_tag_of_a_sysroot(tmp_path: Path, target: str, cross: bool, exp
     sysroot = tmp_path / "sysroot"
     (sysroot / "usr" / "include").mkdir(parents=True)
     (sysroot / "lib").mkdir()
-    if target.endswith("-gnu"):
+    if "-linux-gnu" in target:
         (sysroot / "usr" / "include" / "stdlib.h").write_text("#define __GLIBC__ 2\n#define __GLIBC_MINOR__ 28\n")
     else:
         (sysroot / "usr" / "include" / "stdlib.h").write_text("/* musl defines no version macro */\n")
