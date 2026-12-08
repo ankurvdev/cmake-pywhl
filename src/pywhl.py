@@ -54,6 +54,20 @@ class BuildInfo:
     metadata_template_file: Path | None = None
 
 
+def wheel_tags(wheel_name: str) -> list[str]:
+    """Expand the compressed tag set of a wheel file name into the Tag lines of its WHEEL file (PEP 427)."""
+    # The tags are the last three fields; editable wheel names keep the dashes of a version.
+    if not wheel_name.endswith(".whl") or wheel_name.count("-") < 4:  # noqa: PLR2004
+        raise CMakeBuildWheelError(f"{wheel_name!r} is not a wheel file name")
+    python_tags, abi_tags, platform_tags = wheel_name.removesuffix(".whl").rsplit("-", 3)[1:]
+    return [
+        f"{python_tag}-{abi_tag}-{platform_tag}"
+        for python_tag in python_tags.split(".")
+        for abi_tag in abi_tags.split(".")
+        for platform_tag in platform_tags.split(".")
+    ]
+
+
 @dataclass
 class Args:
     manifest: Path = Path()
@@ -304,12 +318,16 @@ class CMakeBuildWheel:
         yield from self._foreach_wheel_data()
         yield from self._foreach_wheel_script()
 
+    def _editable_wheel_name(self) -> str:
+        return f"{self.build_info.name}-{self.build_info.version}-0.editable-py3-none-any.whl"
+
     def _generate_wheel_content(
         self,
+        wheel_name: str,
         editable: bool = False,
     ) -> Generator[tuple[Path, Path | None, str | None], None, None]:
         """
-        Generates (dest path, source path, content) tuples for a binary distribution (wheel).
+        Generates (dest path, source path, content) tuples for a binary distribution (wheel) named wheel_name.
         as per
         PEP 660 (Editable Installs) https://peps.python.org/pep-0660/#prepare-metadata-for-build-editable
         PEP 427 (Wheel) https://peps.python.org/pep-0427/#the-dist-info-directory
@@ -362,7 +380,7 @@ class CMakeBuildWheel:
         yield add_to_record(
             dist_info / "WHEEL",
             None,
-            string.Template("Wheel-Version: 1.0\nRoot-Is-Purelib: false\nTag: ${tag}").substitute(template_info),
+            "Wheel-Version: 1.0\nRoot-Is-Purelib: false\n" + "".join(f"Tag: {tag}\n" for tag in wheel_tags(wheel_name)),
         )
 
         if self.build_info.license_file:
@@ -406,7 +424,7 @@ class CMakeBuildWheel:
         yield (dist_info / "RECORD", None, record_contents)
 
     def _build_editable_at(self, out_dir: Path, _force_reinstall: bool) -> None:
-        for fpath, src_file, contents in self._generate_wheel_content(editable=True):
+        for fpath, src_file, contents in self._generate_wheel_content(self._editable_wheel_name(), editable=True):
             fabspath = out_dir / fpath
             fabspath.parent.mkdir(parents=True, exist_ok=True)
             if src_file is not None:
@@ -424,13 +442,13 @@ class CMakeBuildWheel:
         _metadata_directory: str | None = None,
     ) -> Path:
         if self.args.editable:
-            whl_file = Path(out_dir) / f"{self.build_info.name}-{self.build_info.version}-0.editable-py3-none-any.whl"
+            whl_file = Path(out_dir) / self._editable_wheel_name()
         else:
             whl_file = Path(out_dir) / (
                 self.whl_file_name or f"{self.build_info.name}-{self.build_info.version}-{self.tag}.whl"
             )
         with zipfile.ZipFile(whl_file, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=0) as archive:
-            for fpath, src_file, contents in self._generate_wheel_content(self.args.editable):
+            for fpath, src_file, contents in self._generate_wheel_content(whl_file.name, self.args.editable):
                 if src_file is not None:
                     archive.write(src_file, fpath)
                 elif contents is not None:

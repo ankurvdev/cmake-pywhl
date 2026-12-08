@@ -45,6 +45,21 @@ cmake --build build --target mypackage   # builds the .whl file
 
 The editable install target (`mypackage_dev_whl`) runs as part of `ALL` and installs import hooks into the active Python environment via a `.pth` file. The wheel target (`mypackage`) produces a distributable `.whl` archive.
 
+## Wheel tags
+
+Wheels are named `<name>-<version>-cp3X-abi3-<platform>.whl`, for the stable ABI of the Python that CMake finds, with the platform tag of the target:
+
+| Target | Platform tag |
+|--------|--------------|
+| Linux with glibc | `manylinux_<major>_<minor>_<arch>` ([PEP 600](https://peps.python.org/pep-0600/)), from the glibc version of the headers that the toolchain compiles against, which are the sysroot's when cross compiling |
+| Linux with musl | `musllinux_<major>_<minor>_<arch>` ([PEP 656](https://peps.python.org/pep-0656/)), from the version that musl's dynamic loader prints. Cross builds cannot run it, so they fall back to `linux_<arch>`, which PyPI rejects, with a warning |
+| macOS | `macosx_11_0_<arch>` |
+| Windows | `win_amd64` |
+
+Configure with `-DPYWHL_PLATFORM_TAG=<tag>` to choose the tag instead, such as `linux_x86_64` for wheels that stay local, or a tag set such as `manylinux_2_17_x86_64.manylinux2014_x86_64`.
+
+A manylinux tag promises that the wheel runs on every Linux with that glibc version or newer. That also takes binaries that link no libraries beyond those that the manylinux policies allow, at the symbol versions they allow, such as libstdc++'s; cmake_pywhl checks only the C library. Run `auditwheel show` on a wheel before publishing it, and `auditwheel repair` to bundle the other libraries that it links.
+
 ## API Reference
 
 ### `add_pywhl_module(name ...)`

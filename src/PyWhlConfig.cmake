@@ -16,6 +16,13 @@ define_property(
   FULL_DOCS
     "This property is used to track the target dependencies of PYWHL packages")
 
+set(PYWHL_PLATFORM_TAG
+    ""
+    CACHE
+      STRING
+      "Platform tag of the wheels, such as manylinux_2_28_x86_64; empty derives it from the target platform"
+)
+
 function(add_pywhl_module name)
   cmake_parse_arguments("args" "" "EXCLUDE_REGEX" "DATA;SCRIPTS;TARGETS"
                         ${ARGN})
@@ -70,6 +77,171 @@ function(add_pywhl_module name)
   endforeach()
 endfunction()
 
+# Reads the C library version from the headers that the project's toolchain
+# compiles against, which are the sysroot's when cross compiling:
+# glibc_<major>_<minor> for glibc, "other" for another C library, and empty when
+# the probe does not compile.
+function(_pywhl_probe_libc output_var)
+  get_property(languages GLOBAL PROPERTY ENABLED_LANGUAGES)
+  if("C" IN_LIST languages)
+    set(extension "c")
+  elseif("CXX" IN_LIST languages)
+    set(extension "cpp")
+  else()
+    set(${output_var}
+        ""
+        PARENT_SCOPE)
+    return()
+  endif()
+  set(probe_dir "${CMAKE_BINARY_DIR}/CMakeFiles/pywhl")
+  file(
+    WRITE "${probe_dir}/libc_probe.${extension}"
+    [=[
+#include <stdlib.h>
+#define PYWHL_STR2(x) #x
+#define PYWHL_STR(x) PYWHL_STR2(x)
+#if defined(__GLIBC__) && defined(__GLIBC_MINOR__)
+#define PYWHL_LIBC "glibc_" PYWHL_STR(__GLIBC__) "_" PYWHL_STR(__GLIBC_MINOR__)
+#else
+#define PYWHL_LIBC "other"
+#endif
+char const* pywhl_libc_info = "INFO" ":" "pywhl_libc[" PYWHL_LIBC "]";
+int pywhl_libc_probe(int argc) { return pywhl_libc_info[argc]; }
+]=])
+  # A static library needs no linker, which cross toolchains may not set up.
+  set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+  try_compile(
+    compiled "${probe_dir}/build"
+    "${probe_dir}/libc_probe.${extension}"
+    COPY_FILE "${probe_dir}/libc_probe.a")
+  set(libc "")
+  if(compiled)
+    file(STRINGS "${probe_dir}/libc_probe.a" info
+         REGEX "INFO:pywhl_libc\\[[^]]*\\]")
+    if(info MATCHES "INFO:pywhl_libc\\[([^]]*)\\]")
+      set(libc "${CMAKE_MATCH_1}")
+    endif()
+  endif()
+  set(${output_var}
+      "${libc}"
+      PARENT_SCOPE)
+endfunction()
+
+# musl defines no version macro, but its dynamic loader prints its version:
+# <major>_<minor>, "unknown" when the loader cannot run, as in cross builds, and
+# empty without a musl loader.
+function(_pywhl_musl_version output_var)
+  set(loaders)
+  foreach(root IN LISTS CMAKE_SYSROOT CMAKE_FIND_ROOT_PATH)
+    file(GLOB found "${root}/lib/ld-musl-*.so.1")
+    list(APPEND loaders ${found})
+  endforeach()
+  if(NOT CMAKE_CROSSCOMPILING)
+    file(GLOB found "/lib/ld-musl-*.so.1")
+    list(APPEND loaders ${found})
+  endif()
+  set(version "")
+  if(loaders)
+    set(version "unknown")
+    list(GET loaders 0 loader)
+    if(NOT CMAKE_CROSSCOMPILING)
+      execute_process(COMMAND "${loader}" OUTPUT_VARIABLE out ERROR_VARIABLE out)
+      if(out MATCHES "Version ([0-9]+)\\.([0-9]+)")
+        set(version "${CMAKE_MATCH_1}_${CMAKE_MATCH_2}")
+      endif()
+    endif()
+  endif()
+  set(${output_var}
+      "${version}"
+      PARENT_SCOPE)
+endfunction()
+
+# Linux wheels name the C library that their binaries need (PEP 600, PEP 656):
+# manylinux_<major>_<minor>_<arch> for glibc and musllinux_<major>_<minor>_<arch>
+# for musl. Binaries need no newer glibc than the headers they compile against.
+function(_pywhl_linux_platform_tag output_var)
+  get_property(tag GLOBAL PROPERTY PYWHL_LINUX_PLATFORM_TAG)
+  if(tag)
+    set(${output_var}
+        "${tag}"
+        PARENT_SCOPE)
+    return()
+  endif()
+
+  string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" arch)
+  if(arch STREQUAL "amd64")
+    set(arch "x86_64")
+  elseif(arch STREQUAL "arm64")
+    set(arch "aarch64")
+  elseif(arch MATCHES "^i[3-6]86$")
+    set(arch "i686")
+  endif()
+  if(arch STREQUAL "x86_64" AND CMAKE_SIZEOF_VOID_P EQUAL 4)
+    set(arch "i686")
+  endif()
+
+  _pywhl_probe_libc(libc)
+  if(libc MATCHES "^glibc_([0-9]+_[0-9]+)$")
+    set(tag "manylinux_${CMAKE_MATCH_1}_${arch}")
+  elseif(libc STREQUAL "other")
+    _pywhl_musl_version(musl)
+    if(musl MATCHES "^[0-9]+_[0-9]+$")
+      set(tag "musllinux_${musl}_${arch}")
+    endif()
+  elseif(NOT CMAKE_CROSSCOMPILING AND Python3_EXECUTABLE)
+    # Without the probe, a native build targets the C library of its Python.
+    execute_process(
+      COMMAND "${Python3_EXECUTABLE}" -c
+              "import os; print(os.confstr('CS_GNU_LIBC_VERSION'))"
+      OUTPUT_VARIABLE glibc
+      ERROR_QUIET)
+    if(glibc MATCHES "^glibc ([0-9]+)\\.([0-9]+)")
+      set(tag "manylinux_${CMAKE_MATCH_1}_${CMAKE_MATCH_2}_${arch}")
+    endif()
+  endif()
+
+  if(NOT tag)
+    set(tag "linux_${arch}")
+    message(
+      WARNING
+        "PyWhl cannot tell the C library version that the wheels target, so "
+        "it tags them ${tag}, which PyPI rejects. Set PYWHL_PLATFORM_TAG to "
+        "their manylinux or musllinux tag.")
+  endif()
+  message(STATUS "PyWhl platform tag: ${tag}")
+  set_property(GLOBAL PROPERTY PYWHL_LINUX_PLATFORM_TAG "${tag}")
+  set(${output_var}
+      "${tag}"
+      PARENT_SCOPE)
+endfunction()
+
+function(_pywhl_platform_tag output_var)
+  if(PYWHL_PLATFORM_TAG)
+    if(NOT PYWHL_PLATFORM_TAG MATCHES "^[A-Za-z0-9_.]+$")
+      message(
+        FATAL_ERROR
+          "PYWHL_PLATFORM_TAG=${PYWHL_PLATFORM_TAG} is not a wheel platform tag")
+    endif()
+    set(tag "${PYWHL_PLATFORM_TAG}")
+  elseif(WIN32)
+    set(tag "win_amd64")
+  elseif(APPLE)
+    set(tag "macosx_11_0_${CMAKE_SYSTEM_PROCESSOR}")
+  elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    _pywhl_linux_platform_tag(tag)
+  elseif(UNIX)
+    set(tag "linux_${CMAKE_SYSTEM_PROCESSOR}")
+  else()
+    message(
+      FATAL_ERROR
+        "add_pywhl_package: Unsupported platform for wheel: ${CMAKE_SYSTEM_NAME}"
+    )
+  endif()
+  set(${output_var}
+      "${tag}"
+      PARENT_SCOPE)
+endfunction()
+
 function(_pywhl_generate_whl_name)
   cmake_parse_arguments("args" "" "OUTPUT_VAR;DISTRIBUTION;VERSION;BUILD;" ""
                         ${ARGN})
@@ -92,18 +264,7 @@ function(_pywhl_generate_whl_name)
   set(python_tag "cp${Python3_VERSION_MAJOR}${Python3_VERSION_MINOR}")
   string(REPLACE "." "" python_tag "${python_tag}")
   set(abi_tag "abi3")
-  if(WIN32)
-    set(platform_tag "win_amd64")
-  elseif(APPLE)
-    set(platform_tag "macosx_11_0_${CMAKE_SYSTEM_PROCESSOR}")
-  elseif(UNIX)
-    set(platform_tag "linux_${CMAKE_SYSTEM_PROCESSOR}")
-  else()
-    message(
-      FATAL_ERROR
-        "add_pywhl_package: Unsupported platform for wheel: ${CMAKE_SYSTEM_NAME}"
-    )
-  endif()
+  _pywhl_platform_tag(platform_tag)
   set(extension whl)
 
   set(whl_name
