@@ -581,13 +581,20 @@ def _configure_platform_tag(tmp_path: Path, args: list[str]) -> tuple[str, str]:
     return (build / "platform_tag.txt").read_text(), result.stdout + result.stderr
 
 
+def _check_platform_tag(tag: str, output: str, expected: str, *, warns: bool) -> None:
+    """Fail unless CMake derived the expected tag and warned exactly when PyPI rejects it."""
+    if tag != expected:
+        pytest.fail(f"Platform tag {tag!r}, not {expected!r}:\n{output}")
+    if warns != ("PYWHL_PLATFORM_TAG" in output):
+        pytest.fail(f"PyWhl {'did not ask' if warns else 'asked'} for PYWHL_PLATFORM_TAG:\n{output}")
+
+
 def test_platform_tag_names_the_hosts_c_library(tmp_path: Path) -> None:
     expected = _host_platform_tag()
     if expected is None:
         pytest.skip("The host's C library is not glibc")
     tag, output = _configure_platform_tag(tmp_path, [])
-    if tag != expected:
-        pytest.fail(f"Platform tag {tag!r}, not {expected!r}:\n{output}")
+    _check_platform_tag(tag, output, expected, warns=False)
 
 
 def test_platform_tag_can_be_set(tmp_path: Path) -> None:
@@ -607,14 +614,24 @@ def test_platform_tag_that_is_set_must_be_a_tag(tmp_path: Path) -> None:
     reason="-A chooses the target platform of the Visual Studio generators, the default generators on Windows",
 )
 @pytest.mark.parametrize(
-    ("generator_platform", "expected"),
-    [("x64", "win_amd64"), ("ARM64", "win_arm64"), ("Win32", "win32")],
+    ("generator_platform", "expected", "warns"),
+    [
+        ("x64", "win_amd64", False),
+        ("ARM64", "win_arm64", False),
+        ("Win32", "win32", False),
+        # ARM64EC compilers define the x64 macros too, but the binaries run only on ARM64 Windows.
+        ("ARM64EC", "win_arm64ec", True),
+    ],
 )
-def test_platform_tag_of_a_windows_target(tmp_path: Path, generator_platform: str, expected: str) -> None:
+def test_platform_tag_of_a_windows_target(
+    tmp_path: Path,
+    generator_platform: str,
+    expected: str,
+    warns: bool,
+) -> None:
     """The compiler's target names the tag, also when an x64 host builds for ARM64."""
     tag, output = _configure_platform_tag(tmp_path, ["-A", generator_platform])
-    if tag != expected:
-        pytest.fail(f"Platform tag {tag!r}, not {expected!r}:\n{output}")
+    _check_platform_tag(tag, output, expected, warns=warns)
 
 
 @pytest.mark.skipif(
@@ -622,24 +639,26 @@ def test_platform_tag_of_a_windows_target(tmp_path: Path, generator_platform: st
     reason="The sysroot tests compile for other targets with clang on Linux",
 )
 @pytest.mark.parametrize(
-    ("target", "cross", "expected"),
+    ("target", "cross", "expected", "warns"),
     [
         # A cross build reads the glibc version of its sysroot's headers, not the host's, and the compiler
         # names the architecture, whatever CMAKE_SYSTEM_PROCESSOR calls it.
-        ("aarch64-linux-gnu", True, "manylinux_2_28_aarch64"),
-        ("i686-linux-gnu", True, "manylinux_2_28_i686"),
-        ("armv7a-linux-gnueabihf", True, "manylinux_2_28_armv7l"),
-        ("powerpc64le-linux-gnu", True, "manylinux_2_28_ppc64le"),
-        ("powerpc64-linux-gnu", True, "manylinux_2_28_ppc64"),
-        ("s390x-linux-gnu", True, "manylinux_2_28_s390x"),
-        ("riscv64-linux-gnu", True, "manylinux_2_28_riscv64"),
+        ("aarch64-linux-gnu", True, "manylinux_2_28_aarch64", False),
+        ("i686-linux-gnu", True, "manylinux_2_28_i686", False),
+        ("armv7a-linux-gnueabihf", True, "manylinux_2_28_armv7l", False),
+        ("powerpc64le-linux-gnu", True, "manylinux_2_28_ppc64le", False),
+        ("powerpc64-linux-gnu", True, "manylinux_2_28_ppc64", False),
+        ("s390x-linux-gnu", True, "manylinux_2_28_s390x", False),
+        ("riscv64-linux-gnu", True, "manylinux_2_28_riscv64", False),
+        # The probe does not know LoongArch, which PyPI rejects, so CMAKE_SYSTEM_PROCESSOR names it.
+        ("loongarch64-linux-gnu", True, "manylinux_2_28_loongarch64", True),
         # musl's loader prints musl's version.
-        ("{arch}-linux-musl", False, "musllinux_1_2_{arch}"),
-        # Cross builds cannot run the loader, so they fall back to linux_<arch> and ask for PYWHL_PLATFORM_TAG.
-        ("{arch}-linux-musl", True, "linux_{arch}"),
+        ("{arch}-linux-musl", False, "musllinux_1_2_{arch}", False),
+        # Cross builds cannot run the loader, so they fall back to linux_<arch>.
+        ("{arch}-linux-musl", True, "linux_{arch}", True),
     ],
 )
-def test_platform_tag_of_a_sysroot(tmp_path: Path, target: str, cross: bool, expected: str) -> None:
+def test_platform_tag_of_a_sysroot(tmp_path: Path, target: str, cross: bool, expected: str, warns: bool) -> None:
     arch = platform.machine()
     target, expected = target.format(arch=arch), expected.format(arch=arch)
     sysroot = tmp_path / "sysroot"
@@ -663,7 +682,4 @@ def test_platform_tag_of_a_sysroot(tmp_path: Path, target: str, cross: bool, exp
     if cross:
         args += ["-DCMAKE_SYSTEM_NAME=Linux", f"-DCMAKE_SYSTEM_PROCESSOR={target.split('-')[0]}"]
     tag, output = _configure_platform_tag(tmp_path, args)
-    if tag != expected:
-        pytest.fail(f"Platform tag {tag!r}, not {expected!r}:\n{output}")
-    if tag.startswith("linux_") and "PYWHL_PLATFORM_TAG" not in output:
-        pytest.fail(f"The fallback did not ask for PYWHL_PLATFORM_TAG:\n{output}")
+    _check_platform_tag(tag, output, expected, warns=warns)

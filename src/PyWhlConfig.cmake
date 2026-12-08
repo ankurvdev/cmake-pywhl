@@ -81,7 +81,8 @@ endfunction()
 # the target, also when cross compiling. libc_var receives glibc_<major>_<minor>
 # for glibc, from the headers that the build compiles against, and "other" for
 # another C library. arch_var receives the architecture as Linux wheel tags name
-# it, or "unknown". Both are empty when the probe does not compile.
+# it, and is empty for architectures that the probe does not know. Both are
+# empty when the probe does not compile.
 function(_pywhl_probe_target libc_var arch_var)
   set(libc "")
   set(arch "")
@@ -105,9 +106,9 @@ function(_pywhl_probe_target libc_var arch_var)
 #else
 #define PYWHL_LIBC "other"
 #endif
-/* ARM64EC defines _M_X64 too, but no wheel platform tag names it. */
+/* ARM64EC defines _M_X64 too, but its binaries run only on ARM64 Windows. */
 #if defined(_M_ARM64EC) || defined(__arm64ec__)
-#define PYWHL_ARCH "unknown"
+#define PYWHL_ARCH "arm64ec"
 #elif defined(__x86_64__) || defined(_M_X64)
 #define PYWHL_ARCH "x86_64"
 #elif defined(__aarch64__) || defined(_M_ARM64)
@@ -126,7 +127,7 @@ function(_pywhl_probe_target libc_var arch_var)
 #elif defined(__riscv) && defined(__riscv_xlen) && __riscv_xlen == 64
 #define PYWHL_ARCH "riscv64"
 #else
-#define PYWHL_ARCH "unknown"
+#define PYWHL_ARCH ""
 #endif
 char const* pywhl_target_info =
     "INFO" ":" "pywhl_target[" PYWHL_LIBC "," PYWHL_ARCH "]";
@@ -155,8 +156,9 @@ int pywhl_target_probe(int argc) { return pywhl_target_info[argc]; }
       PARENT_SCOPE)
 endfunction()
 
-# The architecture that CMAKE_SYSTEM_PROCESSOR names, for when the probe cannot
-# compile.
+# The architecture that CMAKE_SYSTEM_PROCESSOR names, for targets that the probe
+# does not know or cannot compile for. Native builds get the name that pip
+# expects on the build machine, so that the wheels install there.
 function(_pywhl_system_arch output_var)
   string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" arch)
   if(arch MATCHES "^(amd64|x64)$")

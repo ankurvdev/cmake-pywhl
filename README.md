@@ -51,7 +51,7 @@ Wheels are named `<name>-<version>-cp3X-abi3-<platform>.whl`, for the stable ABI
 
 | Target | Platform tag |
 |--------|--------------|
-| Linux with glibc | `manylinux_<major>_<minor>_<arch>` ([PEP 600](https://peps.python.org/pep-0600/)), from the glibc version of the headers that the toolchain compiles against, which are the sysroot's when cross compiling; `<arch>` is one of `x86_64`, `i686`, `aarch64`, `armv7l`, `ppc64le`, `ppc64`, `s390x`, `riscv64` |
+| Linux with glibc | `manylinux_<major>_<minor>_<arch>` ([PEP 600](https://peps.python.org/pep-0600/)), from the glibc version of the headers that the toolchain compiles against, which are the sysroot's when cross compiling; `<arch>` is one of `x86_64`, `i686`, `aarch64`, `armv7l`, `ppc64le`, `ppc64`, `s390x`, `riscv64`. Other architectures take their name from `CMAKE_SYSTEM_PROCESSOR`, with a warning, since PyPI rejects them |
 | Linux with musl | `musllinux_<major>_<minor>_<arch>` ([PEP 656](https://peps.python.org/pep-0656/)), from the version that musl's dynamic loader prints. Cross builds cannot run it, so they fall back to `linux_<arch>`, which PyPI rejects, with a warning |
 | macOS | `macosx_11_0_<arch>` |
 | Windows | `win_amd64`, `win_arm64` or `win32` |
