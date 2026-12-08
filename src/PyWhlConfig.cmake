@@ -16,6 +16,8 @@ define_property(
   FULL_DOCS
     "This property is used to track the target dependencies of PYWHL packages")
 
+set(PYWHL_PLATFORM_TAG "" CACHE STRING "Platform tag of the wheels")
+
 function(add_pywhl_module name)
   cmake_parse_arguments("args" "" "EXCLUDE_REGEX" "DATA;SCRIPTS;TARGETS"
                         ${ARGN})
@@ -70,6 +72,102 @@ function(add_pywhl_module name)
   endforeach()
 endfunction()
 
+# Compiles platform_tag.c with the project's toolchain, as C or C++, and returns the platform tags that it spells out: one, or one per
+# architecture of universal macOS builds.
+function(_pywhl_probe_tags output_var)
+  get_property(languages GLOBAL PROPERTY ENABLED_LANGUAGES)
+  if("C" IN_LIST languages)
+    set(language "C")
+    set(extension "c")
+  elseif("CXX" IN_LIST languages)
+    set(language "CXX")
+    set(extension "cpp")
+  else()
+    message(FATAL_ERROR "PyWhl derives the platform tag with the C or C++ compiler, but the project enables neither. "
+                        "Set PYWHL_PLATFORM_TAG to the platform tag of the wheels.")
+  endif()
+  # The probe is next to this file, or in it when build.py has bundled the module into one file.
+  set(probe "${CMAKE_BINARY_DIR}/CMakeFiles/pywhl/platform_tag.${extension}")
+  if(DEFINED PYWHL_CONTENTS_PLATFORM_TAG_C)
+    file(WRITE "${probe}" "${PYWHL_CONTENTS_PLATFORM_TAG_C}")
+  else()
+    configure_file("${PYWHL_CMAKE_DIR}/platform_tag.c" "${probe}" COPYONLY)
+  endif()
+  # A static library needs no linker, which cross toolchains may not set up. With LTO, clang writes bitcode, which hides the tag.
+  set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+  if(CMAKE_${language}_COMPILER_ID MATCHES "GNU|Clang")
+    string(APPEND CMAKE_${language}_FLAGS " -fno-lto")
+  endif()
+  try_compile(compiled "${CMAKE_BINARY_DIR}/CMakeFiles/pywhl/build" "${probe}" COPY_FILE "${probe}.lib" OUTPUT_VARIABLE output)
+  if(NOT compiled)
+    message(FATAL_ERROR "PyWhl cannot compile ${probe}, which derives the platform tag. "
+                        "Set PYWHL_PLATFORM_TAG to the platform tag of the wheels, or fix the error:\n${output}")
+  endif()
+  file(STRINGS "${probe}.lib" infos REGEX "INFO:pywhl_tag\\[[^]]+\\]")
+  string(REGEX MATCHALL "INFO:pywhl_tag\\[[^]]+\\]" tags "${infos}")
+  list(TRANSFORM tags REPLACE "INFO:pywhl_tag\\[([^]]+)\\]" "\\1")
+  list(REMOVE_DUPLICATES tags)
+  set(${output_var} "${tags}" PARENT_SCOPE)
+endfunction()
+
+# Derives the platform tag of the target from the probe: manylinux_2_28_x86_64 or musllinux_1_2_aarch64, which name the C library that the
+# binaries need (PEP 600, PEP 656), macosx_10_15_x86_64, macosx_14_0_arm64 or macosx_11_0_universal2, or win_amd64.
+function(_pywhl_detected_platform_tag output_var)
+  get_property(tag GLOBAL PROPERTY PYWHL_DETECTED_PLATFORM_TAG)
+  if(tag)
+    set(${output_var} "${tag}" PARENT_SCOPE)
+    return()
+  endif()
+
+  _pywhl_probe_tags(tags)
+  list(LENGTH tags count)
+  if(count EQUAL 1)
+    set(tag "${tags}")
+  elseif(count EQUAL 2 AND tags MATCHES "macosx_[0-9]+_[0-9]+_arm64" AND tags MATCHES "(macosx_[0-9]+_[0-9]+)_x86_64")
+    # Universal macOS builds compile the probe once per architecture, so no compile sees both. universal2 tags name the release of the
+    # x86_64 binaries, since Macs with arm64 processors start at macOS 11.
+    set(tag "${CMAKE_MATCH_1}_universal2")
+  else()
+    message(FATAL_ERROR "PyWhl knows no platform tag for this target, for which its probe names \"${tags}\". "
+                        "Set PYWHL_PLATFORM_TAG to the platform tag of the wheels.")
+  endif()
+  message(STATUS "PyWhl platform tag: ${tag}")
+  set_property(GLOBAL PROPERTY PYWHL_DETECTED_PLATFORM_TAG "${tag}")
+  set(${output_var} "${tag}" PARENT_SCOPE)
+endfunction()
+
+# The platform tag of the wheels: PYWHL_PLATFORM_TAG, or else the tag that the probe derives
+function(_pywhl_platform_tag output_var)
+  if(PYWHL_PLATFORM_TAG)
+    if(NOT PYWHL_PLATFORM_TAG MATCHES "^[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)*$")
+      message(FATAL_ERROR "PYWHL_PLATFORM_TAG=${PYWHL_PLATFORM_TAG} is not a wheel platform tag")
+    endif()
+    set(tag "${PYWHL_PLATFORM_TAG}")
+  else()
+    _pywhl_detected_platform_tag(tag)
+  endif()
+
+  # The platform tags that PyPI accepts, retired ones such as manylinux2010_x86_64 aside
+  set(linux_arches "x86_64|i686|aarch64|armv7l|ppc64le|s390x|riscv64")
+  set(accepted
+      "any|win32|win_amd64|win_arm64|linux_armv[67]l"
+      "manylinux(2014|_[0-9]+_[0-9]+)_(${linux_arches}|ppc64)"
+      "musllinux_[0-9]+_[0-9]+_(${linux_arches})"
+      "macosx_(10_[0-9]+|[1-9][0-9]_0)_(x86_64|arm64|universal2)"
+      "ios_[0-9]+_[0-9]+_(arm64|x86_64)_iphone(os|simulator)"
+      "android_[0-9]+_(armeabi_v7a|arm64_v8a|x86|x86_64)"
+      "pyemscripten_[0-9]+_[0-9]+_wasm32")
+  list(JOIN accepted "|" accepted)
+  # Wheels may name several platform tags, separated by dots, and PyPI checks each one.
+  string(REPLACE "." ";" rejected "${tag}")
+  list(FILTER rejected EXCLUDE REGEX "^(${accepted})$")
+  if(rejected)
+    message(WARNING "PyWhl tags the wheels ${tag}, which PyPI rejects. "
+                    "To upload them, set PYWHL_PLATFORM_TAG to a platform tag that PyPI accepts.")
+  endif()
+  set(${output_var} "${tag}" PARENT_SCOPE)
+endfunction()
+
 function(_pywhl_generate_whl_name)
   cmake_parse_arguments("args" "" "OUTPUT_VAR;DISTRIBUTION;VERSION;BUILD;" ""
                         ${ARGN})
@@ -92,18 +190,7 @@ function(_pywhl_generate_whl_name)
   set(python_tag "cp${Python3_VERSION_MAJOR}${Python3_VERSION_MINOR}")
   string(REPLACE "." "" python_tag "${python_tag}")
   set(abi_tag "abi3")
-  if(WIN32)
-    set(platform_tag "win_amd64")
-  elseif(APPLE)
-    set(platform_tag "macosx_11_0_${CMAKE_SYSTEM_PROCESSOR}")
-  elseif(UNIX)
-    set(platform_tag "linux_${CMAKE_SYSTEM_PROCESSOR}")
-  else()
-    message(
-      FATAL_ERROR
-        "add_pywhl_package: Unsupported platform for wheel: ${CMAKE_SYSTEM_NAME}"
-    )
-  endif()
+  _pywhl_platform_tag(platform_tag)
   set(extension whl)
 
   set(whl_name

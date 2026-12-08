@@ -17,15 +17,23 @@ Each test folder must provide:
   patches/py_add.patch            — adds a new .py file + updates CMakeLists.txt
 """
 
+import importlib.util
 import os
+import platform
+import re
 import shlex
 import shutil
 import subprocess
 import sys
+import sysconfig
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
+from types import ModuleType
 
 import pytest
+from packaging.tags import sys_tags
+from packaging.utils import parse_wheel_filename
 from setuptools_scm import get_version
 
 TESTS_DIR = Path(__file__).resolve().parent
@@ -107,6 +115,41 @@ def _uv_pip_install(
 
 def _mtimes(files: list[Path]) -> dict[Path, float]:
     return {f: f.stat().st_mtime for f in files if f.exists()}
+
+
+def _host_platform_tag() -> str | None:
+    """The platform tag of wheels built for this machine, or None where the toolchain decides it.
+
+    macOS tags name the deployment target of the compiler, and Linux tags without glibc the version of musl.
+    """
+    if sys.platform == "win32":
+        return {"win-amd64": "win_amd64", "win-arm64": "win_arm64", "win32": "win32"}[sysconfig.get_platform()]
+    if sys.platform == "darwin":
+        return None
+    try:
+        libc = os.confstr("CS_GNU_LIBC_VERSION") or ""
+    except (OSError, ValueError):
+        libc = ""
+    if not libc.startswith("glibc "):
+        return None
+    major, minor = libc.removeprefix("glibc ").split(".")[:2]
+    return f"manylinux_{major}_{minor}_{platform.machine()}"
+
+
+def _installable_platforms() -> set[str]:
+    """The platform tags of the wheels that pip installs into this Python."""
+    return {tag.platform for tag in sys_tags()}
+
+
+def _assert_wheel_tags(whl: Path) -> None:
+    """The WHEEL file of a wheel lists the tags of its file name."""
+    with zipfile.ZipFile(whl) as archive:
+        [wheel_file] = [name for name in archive.namelist() if name.endswith(".dist-info/WHEEL")]
+        lines = archive.read(wheel_file).decode().splitlines()
+    listed = {line.removeprefix("Tag: ") for line in lines if line.startswith("Tag: ")}
+    named = {str(tag) for tag in parse_wheel_filename(whl.name)[3]}
+    if listed != named:
+        pytest.fail(f"{wheel_file} of {whl.name} lists the tags {sorted(listed)}, not {sorted(named)}")
 
 
 # Build-phase helpers
@@ -317,6 +360,8 @@ def test_cmake_pywhl(folder_name: str, tmp_path: Path) -> None:
         pytest.fail("No editable install files (*.pth / *_finder.py) found in build venv")
     if not whl_files:
         pytest.fail("No .whl files found in build directory after cmake build")
+    for whl in build_dir.rglob("*.whl"):
+        _assert_wheel_tags(whl)
 
     # 2. Install wheels into runtime venv
     _log("installing wheels into runtime venv")
@@ -398,8 +443,18 @@ def test_all_whl_builds_in_a_fresh_ninja_tree(folder_name: str, tmp_path: Path) 
     )
     _cmake_build(build_dir, "all_whl")
 
-    if not [whl for whl in build_dir.rglob("*.whl") if ".editable" not in whl.name]:
+    whls = [whl for whl in build_dir.rglob("*.whl") if ".editable" not in whl.name]
+    if not whls:
         pytest.fail(f"all_whl produced no wheel under {build_dir}")
+    expected = _host_platform_tag()
+    for whl in whls:
+        _assert_wheel_tags(whl)
+        platforms = {tag.platform for tag in parse_wheel_filename(whl.name)[3]}
+        if expected is None:
+            if not platforms & _installable_platforms():
+                pytest.fail(f"pip does not install {whl.name} on the machine that built it")
+        elif platforms != {expected}:
+            pytest.fail(f"{whl.name} is tagged for {sorted(platforms)}, not {expected}")
 
 
 # PEP 517 build-backend tests (cmake_pywhl.build)
@@ -477,3 +532,270 @@ def test_build_backend_editable_unsupported(backend_folder_name: str, tmp_path: 
         pytest.fail(f"Editable failure did not report the expected message:\n{combined}")
     if "PyWhlConfig.cmake" not in combined:
         pytest.fail(f"Editable failure did not point the user at PyWhlConfig.cmake:\n{combined}")
+
+
+# Wheel tags
+def _pywhl_module() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("pywhl", REPO_ROOT / "src" / "pywhl.py")
+    if spec is None or spec.loader is None:
+        pytest.fail("Cannot load src/pywhl.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize(
+    ("wheel_name", "tags"),
+    [
+        ("pkg-1.0-cp312-abi3-manylinux_2_39_x86_64.whl", ["cp312-abi3-manylinux_2_39_x86_64"]),
+        ("pkg-1.0-0.editable-py3-none-any.whl", ["py3-none-any"]),
+        ("pkg-1.0.0-rc1-0.editable-py3-none-any.whl", ["py3-none-any"]),
+        (
+            "pkg-1.0-1-py2.py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+            [
+                "py2-none-manylinux_2_17_x86_64",
+                "py2-none-manylinux2014_x86_64",
+                "py3-none-manylinux_2_17_x86_64",
+                "py3-none-manylinux2014_x86_64",
+            ],
+        ),
+    ],
+)
+def test_wheel_tags_expand_the_tags_of_the_file_name(wheel_name: str, tags: list[str]) -> None:
+    if (found := _pywhl_module().wheel_tags(wheel_name)) != tags:
+        pytest.fail(f"wheel_tags({wheel_name!r}) returned {found}, not {tags}")
+
+
+@pytest.mark.parametrize("name", ["pkg-1.0.tar.gz", "pkg-cp312-abi3-any.whl"])
+def test_wheel_tags_reject_other_file_names(name: str) -> None:
+    pywhl = _pywhl_module()
+    with pytest.raises(pywhl.CMakeBuildWheelError):
+        pywhl.wheel_tags(name)
+
+
+_PLATFORM_TAG_PROJECT = """\
+cmake_minimum_required(VERSION 3.20)
+project(platform_tag LANGUAGES C)
+include("${PYWHL_CONFIG}")
+_pywhl_platform_tag(tag)
+file(WRITE "${CMAKE_BINARY_DIR}/platform_tag.txt" "${tag}")
+"""
+
+
+def _configure_platform_tag(tmp_path: Path, args: list[str], *, languages: str = "C") -> tuple[str, str]:
+    """Configure a project that only derives the platform tag; returns the tag and CMake's output."""
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "CMakeLists.txt").write_text(_PLATFORM_TAG_PROJECT.replace("LANGUAGES C", f"LANGUAGES {languages}"))
+    config = tmp_path / "PyWhlConfig.cmake"
+    _run([sys.executable, REPO_ROOT / "build.py", config])
+    build = tmp_path / "build"
+    result = _run(["cmake", "-S", project, "-B", build, f"-DPYWHL_CONFIG={config.as_posix()}", *args])
+    return (build / "platform_tag.txt").read_text(), result.stdout + result.stderr
+
+
+def _check_platform_tag(tag: str, output: str, expected: str, *, warns: bool) -> None:
+    """Fail unless CMake tagged the wheels as expected, and warned exactly when PyPI rejects the tag."""
+    if tag != expected:
+        pytest.fail(f"Platform tag {tag!r}, not {expected!r}:\n{output}")
+    if warns != bool(re.search(r"PyPI\s+rejects", output)):
+        pytest.fail(f"PyWhl {'did not warn' if warns else 'warned'} that PyPI rejects {tag!r}:\n{output}")
+
+
+def test_platform_tag_of_the_host(tmp_path: Path) -> None:
+    tag, output = _configure_platform_tag(tmp_path, [])
+    expected = _host_platform_tag()
+    if expected is not None:
+        _check_platform_tag(tag, output, expected, warns=False)
+    elif tag not in _installable_platforms():
+        pytest.fail(f"pip does not install wheels tagged {tag!r} on the machine that built them:\n{output}")
+
+
+@pytest.mark.parametrize(
+    ("languages", "override", "warns"),
+    [
+        ("C", "manylinux_2_28_x86_64.manylinux2014_x86_64", False),
+        ("NONE", "manylinux_2_28_x86_64.manylinux2014_x86_64", False),
+        ("NONE", "any", False),
+        ("NONE", "linux_armv7l", False),
+        ("NONE", "ios_13_0_arm64_iphoneos", False),
+        ("NONE", "android_24_arm64_v8a", False),
+        ("NONE", "pyemscripten_2026_0_wasm32", False),
+        # PyPI checks each tag of a wheel.
+        ("NONE", "linux_x86_64", True),
+        ("NONE", "manylinux_2_28_x86_64.linux_x86_64", True),
+    ],
+)
+def test_platform_tag_can_be_set(tmp_path: Path, languages: str, override: str, warns: bool) -> None:
+    """A tag that is set needs no probe, so no C or C++ compiler either."""
+    tag, output = _configure_platform_tag(tmp_path, [f"-DPYWHL_PLATFORM_TAG={override}"], languages=languages)
+    _check_platform_tag(tag, output, override, warns=warns)
+
+
+@pytest.mark.parametrize("override", ["linux-x86_64", "manylinux_2_28_x86_64..manylinux2014_x86_64"])
+def test_platform_tag_that_is_set_must_be_a_tag(tmp_path: Path, override: str) -> None:
+    with pytest.raises(RuntimeError, match=r"is\s+not\s+a\s+wheel\s+platform\s+tag"):
+        _configure_platform_tag(tmp_path, [f"-DPYWHL_PLATFORM_TAG={override}"])
+
+
+@pytest.mark.parametrize(
+    ("languages", "args", "error"),
+    [
+        ("NONE", [], r"the\s+project\s+enables\s+neither"),
+        # The macro breaks the probe's declaration of the tag, but none of CMake's checks of the compiler.
+        ("C", ["-DCMAKE_C_FLAGS=-Dpywhl_tag=1"], r"cannot\s+compile"),
+    ],
+)
+def test_platform_tag_needs_the_probe(tmp_path: Path, languages: str, args: list[str], error: str) -> None:
+    """Configuring fails unless the probe compiles, or a tag is set."""
+    with pytest.raises(RuntimeError, match=error):
+        _configure_platform_tag(tmp_path, args, languages=languages)
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32" or not os.environ.get("CMAKE_GENERATOR", "Visual Studio").startswith("Visual Studio"),
+    reason="-A chooses the target platform of the Visual Studio generators, the default generators on Windows",
+)
+@pytest.mark.parametrize(
+    ("generator_platform", "expected", "warns"),
+    [
+        ("x64", "win_amd64", False),
+        ("ARM64", "win_arm64", False),
+        ("Win32", "win32", False),
+        # ARM64EC compilers define the x64 macros too, but the binaries run only on ARM64 Windows.
+        ("ARM64EC", "win_arm64ec", True),
+    ],
+)
+def test_platform_tag_of_a_windows_target(
+    tmp_path: Path,
+    generator_platform: str,
+    expected: str,
+    warns: bool,
+) -> None:
+    """The compiler's target names the tag, also when an x64 host builds for ARM64."""
+    tag, output = _configure_platform_tag(tmp_path, ["-A", generator_platform])
+    _check_platform_tag(tag, output, expected, warns=warns)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Apple's toolchains target macOS")
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        # The deployment target names the oldest release, by its major version alone from macOS 11 on.
+        (["-DCMAKE_OSX_ARCHITECTURES=arm64", "-DCMAKE_OSX_DEPLOYMENT_TARGET=12.3"], "macosx_12_0_arm64"),
+        (["-DCMAKE_OSX_ARCHITECTURES=x86_64", "-DCMAKE_OSX_DEPLOYMENT_TARGET=10.15"], "macosx_10_15_x86_64"),
+        # Macs with arm64 processors start at macOS 11.
+        (["-DCMAKE_OSX_ARCHITECTURES=arm64", "-DCMAKE_OSX_DEPLOYMENT_TARGET=10.15"], "macosx_11_0_arm64"),
+        # The compiler's flags set the deployment target too, and universal binaries load from the older
+        # release of their two architectures.
+        (
+            [
+                "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64",
+                "-DCMAKE_OSX_DEPLOYMENT_TARGET=",
+                "-DCMAKE_C_FLAGS=-mmacosx-version-min=10.13",
+            ],
+            "macosx_10_13_universal2",
+        ),
+    ],
+)
+def test_platform_tag_of_a_macos_target(tmp_path: Path, args: list[str], expected: str) -> None:
+    tag, output = _configure_platform_tag(tmp_path, args)
+    _check_platform_tag(tag, output, expected, warns=False)
+
+
+requires_clang_on_linux = pytest.mark.skipif(
+    not sys.platform.startswith("linux") or shutil.which("clang") is None,
+    reason="These tests compile for other targets with clang on Linux",
+)
+
+# The stdlib.h of each C library. glibc names its version, while musl names none, but marks the types that its
+# headers define, and has defined __REDIR since 1.2.
+_STDLIB_H = {
+    "glibc-2.28": "#define __GLIBC__ 2\n#define __GLIBC_MINOR__ 28\n",
+    "musl-1.1": "#define __DEFINED_size_t\n",
+    "musl-1.2": "#define __DEFINED_size_t\n#define __REDIR(x, y)\n",
+}
+
+
+@requires_clang_on_linux
+@pytest.mark.parametrize(
+    ("target", "libc", "expected", "warns"),
+    [
+        # A cross build reads the C library of its sysroot's headers, not the host's, and the compiler
+        # names the architecture, whatever CMAKE_SYSTEM_PROCESSOR calls it.
+        ("aarch64-linux-gnu", "glibc-2.28", "manylinux_2_28_aarch64", False),
+        ("i686-linux-gnu", "glibc-2.28", "manylinux_2_28_i686", False),
+        ("armv7a-linux-gnueabihf", "glibc-2.28", "manylinux_2_28_armv7l", False),
+        ("powerpc64le-linux-gnu", "glibc-2.28", "manylinux_2_28_ppc64le", False),
+        ("powerpc64-linux-gnu", "glibc-2.28", "manylinux_2_28_ppc64", False),
+        ("s390x-linux-gnu", "glibc-2.28", "manylinux_2_28_s390x", False),
+        ("riscv64-linux-gnu", "glibc-2.28", "manylinux_2_28_riscv64", False),
+        ("aarch64-linux-musl", "musl-1.2", "musllinux_1_2_aarch64", False),
+        ("x86_64-linux-musl", "musl-1.1", "musllinux_1_1_x86_64", False),
+        # pip installs manylinux wheels for LoongArch, which PyPI rejects.
+        ("loongarch64-linux-gnu", "glibc-2.28", "manylinux_2_28_loongarch64", True),
+    ],
+)
+def test_platform_tag_of_a_sysroot(tmp_path: Path, target: str, libc: str, expected: str, warns: bool) -> None:
+    tag, output = _configure_platform_tag(tmp_path, _cross_build_args(tmp_path, target, libc))
+    _check_platform_tag(tag, output, expected, warns=warns)
+
+
+@requires_clang_on_linux
+@pytest.mark.parametrize(
+    "target",
+    [
+        # pip installs manylinux wheels for no other architecture, nor for armv7l without the hard-float ABI.
+        "mips64el-linux-gnuabi64",
+        "armv7a-linux-gnueabi",
+    ],
+)
+def test_platform_tag_of_an_unknown_target(tmp_path: Path, target: str) -> None:
+    with pytest.raises(RuntimeError, match=r"knows\s+no\s+platform\s+tag\s+for\s+this\s+target"):
+        _configure_platform_tag(tmp_path, _cross_build_args(tmp_path, target, "glibc-2.28"))
+
+
+def _cross_build_args(tmp_path: Path, target: str, libc: str) -> list[str]:
+    """CMake arguments that cross compile for a target with clang, against the stdlib.h of a C library."""
+    sysroot = tmp_path / "sysroot"
+    (sysroot / "usr" / "include").mkdir(parents=True)
+    (sysroot / "usr" / "include" / "stdlib.h").write_text(_STDLIB_H[libc])
+    return [
+        "-DCMAKE_SYSTEM_NAME=Linux",
+        f"-DCMAKE_SYSTEM_PROCESSOR={target.split('-')[0]}",
+        "-DCMAKE_C_COMPILER=clang",
+        f"-DCMAKE_C_COMPILER_TARGET={target}",
+        f"-DCMAKE_SYSROOT={sysroot.as_posix()}",
+        "-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY",
+    ]
+
+
+@requires_clang_on_linux
+@pytest.mark.parametrize(
+    ("target", "expected"),
+    [
+        # The deployment target names the oldest release, by its major version alone from macOS 11 on.
+        ("arm64-apple-macos12.3", "macosx_12_0_arm64"),
+        ("x86_64-apple-macos26.1", "macosx_26_0_x86_64"),
+        ("x86_64-apple-macos10.15", "macosx_10_15_x86_64"),
+        # Releases before 10.10 take four digits in the compiler's macro.
+        ("x86_64-apple-macos10.9", "macosx_10_9_x86_64"),
+        # Macs with arm64 processors start at macOS 11.
+        ("arm64-apple-macos10.15", "macosx_11_0_arm64"),
+        ("x86_64-pc-windows-msvc", "win_amd64"),
+        ("aarch64-pc-windows-msvc", "win_arm64"),
+        ("i686-pc-windows-msvc", "win32"),
+        ("x86_64-w64-windows-gnu", "win_amd64"),
+    ],
+)
+def test_probe_of_a_target(tmp_path: Path, target: str, expected: str) -> None:
+    """The probe names macOS and Windows targets from the compiler's predefined macros alone."""
+    include = tmp_path / "include"
+    include.mkdir()
+    (include / "stdlib.h").write_text("")
+    probe = tmp_path / "probe.o"
+    source = REPO_ROOT / "src" / "platform_tag.c"
+    _run(["clang", f"--target={target}", "-nostdinc", "-isystem", include, "-c", source, "-o", probe])
+    tags = re.findall(rb"INFO:pywhl_tag\[([^\]]+)\]", probe.read_bytes())
+    if tags != [expected.encode()]:
+        pytest.fail(f"The probe names {tags} for {target}, not {expected}")

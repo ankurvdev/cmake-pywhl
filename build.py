@@ -15,4 +15,7 @@ with out_path.open("a", encoding="utf-8") as out:
     out.write("set(PYWHL_CONTENTS_EDITABLE_FINDER_PY [====[\n")
     out.write((script_dir / "src" / "editable_finder.py").read_text(encoding="utf-8"))
     out.write("]====])\n")
+    out.write("set(PYWHL_CONTENTS_PLATFORM_TAG_C [====[\n")
+    out.write((script_dir / "src" / "platform_tag.c").read_text(encoding="utf-8"))
+    out.write("]====])\n")
     out.write("PyWhl_Init()\n")
