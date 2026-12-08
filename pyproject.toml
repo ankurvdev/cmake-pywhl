@@ -79,6 +79,6 @@ package-dir = { "cmake_pywhl" = "src" }
 include-package-data = true
 
 [tool.setuptools.package-data]
-"*" = ["*.cmake"]
+"*" = ["*.cmake", "*.c"]
 
 [tool.setuptools_scm]

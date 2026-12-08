@@ -45,6 +45,20 @@ cmake --build build --target mypackage   # builds the .whl file
 
 The editable install target (`mypackage_dev_whl`) runs as part of `ALL` and installs import hooks into the active Python environment via a `.pth` file. The wheel target (`mypackage`) produces a distributable `.whl` archive.
 
+## Wheel tags
+
+Wheels are named `<name>-<version>-cp3X-abi3-<platform>.whl`, for the stable ABI of the Python that CMake finds.
+The cmake module attempts to automatically guess the platform tag during configure by using the toolchain to compile a snippet ([`src/platform_tag.c`](src/platform_tag.c)).
+
+| Target | Platform tag |
+|--------|--------------|
+| Linux with glibc | `manylinux_<major>_<minor>_<arch>` ([PEP 600](https://peps.python.org/pep-0600/)), from the glibc version of the headers that the toolchain compiles against |
+| Linux with musl | `musllinux_1_2_<arch>` ([PEP 656](https://peps.python.org/pep-0656/)), or `musllinux_1_1_<arch>` for musl 1.1, which musl's headers tell apart |
+| macOS | `macosx_<major>_<minor>_<arch>`, from the deployment target of the compiler (`CMAKE_OSX_DEPLOYMENT_TARGET`); `<arch>` is `arm64`, `x86_64` or `universal2` |
+| Windows | `win_amd64`, `win_arm64` or `win32` |
+
+Configure with `-DPYWHL_PLATFORM_TAG=<tag>` to choose the tag instead. Configuring fails without it for other targets, and for projects that enable neither C nor C++.
+
 ## API Reference
 
 ### `add_pywhl_module(name ...)`
